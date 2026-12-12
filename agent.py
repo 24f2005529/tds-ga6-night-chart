@@ -29,6 +29,8 @@ logging.basicConfig(
 log = logging.getLogger("ga6-night-agent")
 
 NOTIFY_EMAIL_TO = os.getenv('NOTIFY_EMAIL_TO','').strip()
+GEMINI_API_KEY = os.getenv('GEMINI_API_KEY','').strip()
+GROQ_API_KEY = os.getenv('GROQ_API_KEY','').strip()
 SMTP_HOST = os.getenv('SMTP_HOST','').strip()
 SMTP_PORT = int(os.getenv('SMTP_PORT','587'))
 SMTP_USER = os.getenv('SMTP_USER','').strip()
@@ -587,6 +589,72 @@ def parse_svg_texts(texts: list[dict[str, Any]]) -> dict[str, int]:
     return {}
 
 
+async def llm_extract_fallback(run_dir: Path, evidence: dict[str, Any], page_meta: dict[str, Any]) -> dict[str, Any]:
+    """Best-effort fallback using Gemini/Groq when deterministic parsing fails."""
+    prompt = (
+        "You are extracting data from a chart for an assignment. "
+        "Return ONLY valid JSON with keys: assignment (string) and values (object mapping date codes like D01 to whole-dollar integers). "
+        "No markdown, no explanation.\n"
+        f"Page text (truncated):\n{(page_meta.get('bodyText') or '')[:12000]}\n"
+    )
+    # Gemini vision
+    if GEMINI_API_KEY:
+        try:
+            import base64 as _b64
+            img_path = run_dir / 'chart.png'
+            img_b64 = _b64.b64encode(img_path.read_bytes()).decode() if img_path.exists() else None
+            parts = [{"text": prompt}]
+            if img_b64:
+                parts.append({"inline_data": {"mime_type": "image/png", "data": img_b64}})
+            body = {"contents": [{"parts": parts}], "generationConfig": {"temperature": 0}}
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={GEMINI_API_KEY}"
+            async with httpx.AsyncClient(timeout=60) as c:
+                r = await c.post(url, json=body)
+                if r.status_code == 200:
+                    txt = r.json()['candidates'][0]['content']['parts'][0]['text']
+                    txt = re.sub(r'^```json\s*|^```\s*|```$', '', txt.strip(), flags=re.MULTILINE).strip()
+                    obj = json.loads(txt)
+                    if isinstance(obj, dict) and 'values' in obj:
+                        vv = {}
+                        for k,v in (obj.get('values') or {}).items():
+                            key = normalize_date_code(k) or str(k)
+                            if is_number(v): vv[key] = int(round(float(v)))
+                        if vv:
+                            return {'assignment': obj.get('assignment'), 'values': vv, 'debug': {'strategies':[{'name':'gemini_vision'}]}}
+                else:
+                    log.warning('Gemini fallback failed: %s %s', r.status_code, r.text[:300])
+        except Exception as e:
+            log.exception('Gemini fallback error: %s', e)
+    # Groq text fallback
+    if GROQ_API_KEY:
+        try:
+            body = {
+                "model": "llama-3.3-70b-versatile",
+                "messages": [{"role":"user","content": prompt}],
+                "temperature": 0
+            }
+            async with httpx.AsyncClient(timeout=60) as c:
+                r = await c.post("https://api.groq.com/openai/v1/chat/completions",
+                                 headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type":"application/json"},
+                                 json=body)
+                if r.status_code == 200:
+                    txt = r.json()['choices'][0]['message']['content']
+                    txt = re.sub(r'^```json\s*|^```\s*|```$', '', txt.strip(), flags=re.MULTILINE).strip()
+                    obj = json.loads(txt)
+                    if isinstance(obj, dict) and 'values' in obj:
+                        vv = {}
+                        for k,v in (obj.get('values') or {}).items():
+                            key = normalize_date_code(k) or str(k)
+                            if is_number(v): vv[key] = int(round(float(v)))
+                        if vv:
+                            return {'assignment': obj.get('assignment'), 'values': vv, 'debug': {'strategies':[{'name':'groq_text'}]}}
+                else:
+                    log.warning('Groq fallback failed: %s %s', r.status_code, r.text[:300])
+        except Exception as e:
+            log.exception('Groq fallback error: %s', e)
+    return {'assignment': None, 'values': {}, 'debug': {'strategies':[{'name':'llm_none'}]}}
+
+
 async def handle_active_window(client: httpx.AsyncClient, conn: sqlite3.Connection, status: dict[str, Any]) -> None:
     ts = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     run_dir = WORKSPACE / 'runs' / ts
@@ -606,11 +674,22 @@ async def handle_active_window(client: httpx.AsyncClient, conn: sqlite3.Connecti
     values = parsed.get('values') or {}
     if not assignment or not values:
         log_event(conn, 'extraction_failed', {'assignment': assignment, 'value_count': len(values), 'debug': parsed.get('debug')})
-        notify('GA6 chart extraction BLOCKED', f'Chart was active but extraction was not confident.\nassignment={assignment}\nvalues={values}\nrun_dir={run_dir}\nTime: {utc_now()}')
-        (run_dir / 'BLOCKED.txt').write_text(
-            f'Could not confidently extract assignment/values.\nassignment={assignment}\nvalues={values}\ndebug={json.dumps(parsed.get("debug"), ensure_ascii=False)}\n',
-            encoding='utf-8')
-        return
+        # LLM fallback
+        meta = (evidence.get('extracted') or {}).get('meta') or {}
+        llm = await llm_extract_fallback(run_dir, evidence, meta)
+        if llm.get('assignment') and llm.get('values'):
+            assignment = llm['assignment']
+            values = llm['values']
+            parsed['debug'] = (parsed.get('debug') or {})
+            parsed['debug']['llm_fallback'] = llm.get('debug')
+            (run_dir / 'llm_fallback.json').write_text(json.dumps(llm, indent=2, ensure_ascii=False), encoding='utf-8')
+            log_event(conn, 'llm_fallback_used', {'assignment': assignment, 'value_count': len(values)})
+        else:
+            notify('GA6 chart extraction BLOCKED', f'Chart was active but extraction was not confident.\nassignment={assignment}\nvalues={values}\nrun_dir={run_dir}\nTime: {utc_now()}')
+            (run_dir / 'BLOCKED.txt').write_text(
+                f'Could not confidently extract assignment/values.\nassignment={assignment}\nvalues={values}\ndebug={json.dumps(parsed.get("debug"), ensure_ascii=False)}\nllm={json.dumps(llm, ensure_ascii=False)}\n',
+                encoding='utf-8')
+            return
 
     report = build_report_json(assignment, values)
     (run_dir / 'report.json').write_text(json.dumps(report, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
