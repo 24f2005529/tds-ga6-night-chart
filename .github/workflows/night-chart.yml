@@ -38,6 +38,12 @@ jobs:
           GITHUB_BRANCH: main
           HEADLESS: "true"
           GA6_POLL_SECONDS: "30"
+          NOTIFY_EMAIL_TO: ${{ secrets.NOTIFY_EMAIL_TO }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          SMTP_FROM: ${{ secrets.SMTP_FROM }}
         run: |
           python - <<'PY'
           import os, time, subprocess, sys
