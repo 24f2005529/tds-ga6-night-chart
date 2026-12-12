@@ -28,6 +28,41 @@ logging.basicConfig(
 )
 log = logging.getLogger("ga6-night-agent")
 
+NOTIFY_EMAIL_TO = os.getenv('NOTIFY_EMAIL_TO','').strip()
+SMTP_HOST = os.getenv('SMTP_HOST','').strip()
+SMTP_PORT = int(os.getenv('SMTP_PORT','587'))
+SMTP_USER = os.getenv('SMTP_USER','').strip()
+SMTP_PASS = os.getenv('SMTP_PASS','').strip()
+SMTP_FROM = os.getenv('SMTP_FROM','').strip() or SMTP_USER
+
+def notify(subject: str, body: str) -> None:
+    # always log notification to file
+    try:
+        ensure_dirs()
+        nlog = WORKSPACE / 'notifications.log'
+        with nlog.open('a', encoding='utf-8') as f:
+            f.write(f'[{utc_now()}] {subject}\n{body}\n\n')
+    except Exception:
+        pass
+    if not (NOTIFY_EMAIL_TO and SMTP_HOST and SMTP_USER and SMTP_PASS):
+        log.info('Notification (no SMTP configured): %s', subject)
+        return
+    try:
+        import smtplib
+        from email.message import EmailMessage
+        msg = EmailMessage()
+        msg['Subject'] = subject
+        msg['From'] = SMTP_FROM
+        msg['To'] = NOTIFY_EMAIL_TO
+        msg.set_content(body)
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=30) as server:
+            server.starttls()
+            server.login(SMTP_USER, SMTP_PASS)
+            server.send_message(msg)
+        log.info('Email notification sent: %s', subject)
+    except Exception as e:
+        log.exception('Email notify failed: %s', e)
+
 EMAIL = os.environ["GA6_EMAIL"]
 QUIZ_SIGN = os.environ["GA6_QUIZ_SIGN"]
 QUESTION_ID = os.getenv("GA6_QUESTION_ID", "q-night-chart-server")
@@ -557,6 +592,7 @@ async def handle_active_window(client: httpx.AsyncClient, conn: sqlite3.Connecti
     run_dir = WORKSPACE / 'runs' / ts
     run_dir.mkdir(parents=True, exist_ok=True)
     log_event(conn, 'chart_active', {'status': status, 'run_dir': str(run_dir)})
+    notify('GA6 chart is ACTIVE', f'Chart window opened/active.\nStatus: {json.dumps(status, ensure_ascii=False)}\nRun dir: {run_dir}\nTime: {utc_now()}')
 
     chart_url = question_data_url()
     (run_dir / 'status.json').write_text(json.dumps(status, indent=2), encoding='utf-8')
@@ -570,6 +606,7 @@ async def handle_active_window(client: httpx.AsyncClient, conn: sqlite3.Connecti
     values = parsed.get('values') or {}
     if not assignment or not values:
         log_event(conn, 'extraction_failed', {'assignment': assignment, 'value_count': len(values), 'debug': parsed.get('debug')})
+        notify('GA6 chart extraction BLOCKED', f'Chart was active but extraction was not confident.\nassignment={assignment}\nvalues={values}\nrun_dir={run_dir}\nTime: {utc_now()}')
         (run_dir / 'BLOCKED.txt').write_text(
             f'Could not confidently extract assignment/values.\nassignment={assignment}\nvalues={values}\ndebug={json.dumps(parsed.get("debug"), ensure_ascii=False)}\n',
             encoding='utf-8')
@@ -595,6 +632,10 @@ async def handle_active_window(client: httpx.AsyncClient, conn: sqlite3.Connecti
                  (utc_now(), assignment, permalink, submit_resp.get('correct'), submit_resp.get('total'), submit_resp.get('score'), json.dumps(submit_resp, ensure_ascii=False)))
     conn.commit()
     log_event(conn, 'submitted', {'permalink': permalink, 'response': submit_resp})
+    # also save a clear submission log
+    with (WORKSPACE / 'submissions.log').open('a', encoding='utf-8') as _f:
+        _f.write(f'[{utc_now()}] assignment={assignment} permalink={permalink} response={json.dumps(submit_resp, ensure_ascii=False)}\n')
+    notify('GA6 chart submitted', f'Submitted GA6 chart answer.\nAssignment: {assignment}\nPermalink: {permalink}\nResponse: {json.dumps(submit_resp, ensure_ascii=False)}\nTime: {utc_now()}')
 
 
 async def main() -> None:
@@ -625,6 +666,7 @@ async def main() -> None:
                     last_active_key = None
             except PermissionError as e:
                 log_event(conn, 'auth_error', {'error': str(e)})
+                notify('GA6 agent AUTH ERROR', f'Quiz sign/session may be expired.\nError: {e}\nTime: {utc_now()}')
                 log.error('AUTH ERROR - quizSign may be expired. Refresh login and update GA6_QUIZ_SIGN in .env. Sleeping 5 min.')
                 if once:
                     raise
