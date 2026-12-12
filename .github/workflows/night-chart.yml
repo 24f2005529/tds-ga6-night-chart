@@ -1,0 +1,52 @@
+name: GA6 Night Chart Monitor
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ga6-night-chart
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Poll for chart window (loops ~24 min)
+        env:
+          GA6_EMAIL: ${{ secrets.GA6_EMAIL }}
+          GA6_QUIZ_SIGN: ${{ secrets.GA6_QUIZ_SIGN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_BRANCH: main
+          HEADLESS: "true"
+          GA6_POLL_SECONDS: "30"
+        run: |
+          python - <<'PY'
+          import os, time, subprocess, sys
+          # run the agent in a loop for ~24 minutes (30s polls inside agent would run forever; use --once in a loop)
+          end = time.time() + 24*60
+          while time.time() < end:
+              print('=== poll ===', flush=True)
+              r = subprocess.run([sys.executable, 'agent.py', '--once'], env=os.environ.copy())
+              print('exit', r.returncode, flush=True)
+              # if it submitted successfully, the agent exits 0; keep watching in case another window appears
+              time.sleep(30)
+          PY
