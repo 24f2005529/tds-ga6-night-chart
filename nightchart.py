@@ -84,12 +84,17 @@ HOOKS_JS = r"""
           let tx = x, ty = y;
           if (ctx.getTransform) { const t = ctx.getTransform(); tx = t.a*x + t.c*y + t.e; ty = t.b*x + t.d*y + t.f; }
           const c = ctx.canvas;
-          let cx = tx, cy = ty;
+          let cx = tx, cy = ty, pageX = tx, pageY = ty;
           if (c && c.getBoundingClientRect && c.width && c.height) {
             const r = c.getBoundingClientRect();
-            if (r.width && r.height) { cx = tx * r.width / c.width; cy = ty * r.height / c.height; }
+            if (r.width && r.height) {
+              cx = tx * r.width / c.width; cy = ty * r.height / c.height;
+              pageX = r.x + cx; pageY = r.y + cy;
+            } else { pageX = r.x + tx; pageY = r.y + ty; }
           }
-          push("ct", {s: text, x: Math.round(cx*10)/10, y: Math.round(cy*10)/10, cid: canvasId(c),
+          push("ct", {s: text, x: Math.round(cx*10)/10, y: Math.round(cy*10)/10,
+                       px: Math.round(pageX*10)/10, py: Math.round(pageY*10)/10,
+                       cid: canvasId(c),
                        font: String(ctx.font || ""), align: String(ctx.textAlign || "")});
         } catch (e) {}
         return Reflect.apply(target, ctx, args);
@@ -136,7 +141,7 @@ HOOKS_JS = r"""
           rec.attributeName !== "aria-label" && rec.attributeName !== "title") continue;
       lastText.set(el, s);
       push("mut", Object.assign({type: rec.type, attr: rec.attributeName || "", s,
-                                 ps: containerText(el)}, boxOf(el)));
+                                 ps: containerText(el), mx: state.mx, my: state.my}, boxOf(el)));
     }
   });
   const observe = (root) => {
@@ -1284,6 +1289,56 @@ def parse_capture(cap: dict) -> dict:
         for code, value, is_approx in pairs_in_text(t, code_re):
             (tip_approx if is_approx else tip_votes)[code][value] += 1
 
+    # Tooltips that show a bare value ("$43,404") carry no date code. Attribute them
+    # to the axis label nearest to where the pointer was.
+    axis_points: list[tuple[str, float]] = []
+    for fr in frames:
+        for el in (fr.get("labels") or []) + (fr.get("visible_nodes") or []):
+            s = str(el.get("s") or "").strip()
+            m = re.fullmatch(r"[A-Za-z]{1,3}\s*0*(\d{1,3})", s)
+            if m and "x" in el:
+                axis_points.append((f"D{int(m.group(1)):02d}", float(el.get("x") or 0)))
+    for e in logs:
+        if e.get("p") != "load":
+            continue
+        s = str(e.get("s") or "").strip()
+        m = re.fullmatch(r"[A-Za-z]{1,3}\s*0*(\d{1,3})", s)
+        if m and (e.get("px") is not None or e.get("x") is not None):
+            axis_points.append((f"D{int(m.group(1)):02d}", float(e.get("px", e.get("x")) or 0)))
+    if tip_votes:
+        known = set(tip_votes)
+        axis_points = [p for p in axis_points if p[0] not in known] or axis_points
+    orphan_votes: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+    if axis_points:
+        best_axis: dict[str, float] = {}
+        for c, px in axis_points:
+            best_axis[c] = px if c not in best_axis else (best_axis[c] + px) / 2
+        axis_points = list(best_axis.items())
+        seen_orphan: set[tuple] = set()
+        for e in logs:
+            if e.get("k") != "mut" or e.get("p") == "load":
+                continue
+            anchor = e.get("mx")
+            if anchor is None and e.get("x") is not None:
+                anchor = float(e["x"]) + float(e.get("w") or 0) / 2
+            if anchor is None:
+                continue
+            for text in (e.get("s") or "", e.get("ps") or ""):
+                text = str(text or "")
+                if not text or len(text) > 500 or code_re.search(text):
+                    continue
+                v = pick_value(text, code_re)
+                if not v:
+                    continue
+                code, dist = min(((c, abs(px - float(anchor))) for c, px in axis_points), key=lambda t: t[1])
+                if dist > 60:
+                    continue
+                key = (code, v[0], round(float(anchor) / 8))
+                if key in seen_orphan:
+                    continue
+                seen_orphan.add(key)
+                orphan_votes[code][v[0]] += 1
+
     # ---- structured data sources -----------------------------------------
     data_sources: list[tuple[str, Any]] = []
     visible_texts: list[str] = []
@@ -1306,12 +1361,17 @@ def parse_capture(cap: dict) -> dict:
                 visible_texts.append(" | ".join(str(c) for c in row))
     # Text a person can see on the page or painted on a canvas (titles often carry the assignment ID).
     for e in logs:
-        if e.get("k") in ("ct", "mut"):
+        if e.get("k") == "ct" or (e.get("k") == "mut" and e.get("vis")):
             s = str(e.get("s") or "").strip()
             if s:
                 visible_texts.append(s)
     for nr in cap.get("network") or []:
-        for j in _json_chunks(nr.get("body") or ""):
+        body = nr.get("body") or ""
+        ctype = str(nr.get("ctype") or "").lower()
+        # Full HTML pages often embed decoy JSON; real chart data comes from XHR/fetch JSON/CSV.
+        if "html" in ctype:
+            continue
+        for j in _json_chunks(body):
             data_sources.append(("network", j))
     for e in logs:
         if e.get("k") in ("json", "atob", "decode", "decrypt", "resp", "worker"):
@@ -1362,6 +1422,10 @@ def parse_capture(cap: dict) -> dict:
     sources = []
     if tip_votes:
         sources.append(("tooltip", votes_to_map(tip_votes), SOURCE_WEIGHT["tooltip"]))
+    if orphan_votes:
+        sources.append(("tooltip-position", votes_to_map(orphan_votes), 2.6))
+    if tip_approx:
+        sources.append(("tooltip-approx", votes_to_map(tip_approx), 1.2))
     for name, weight in (("library", 3.0), ("element-data", 3.0), ("runtime", 2.0),
                          ("network", 2.0), ("globals", 2.0)):
         v = votes_to_map(mined_by_source.get(name) or {})
@@ -1379,7 +1443,8 @@ def parse_capture(cap: dict) -> dict:
             combined[code][val] += weight
     combined_map = votes_to_map(combined)
 
-    codes = set(combined_map) | set(votes_to_map(tip_votes)) | set(expected_codes(set(combined_map) | set(votes_to_map(tip_votes))) or set())
+    codes = set(combined_map) | set(votes_to_map(tip_votes))
+    codes |= set(expected_codes(codes) or set())
     exp = expected_codes(codes)
     if exp:
         codes = exp
@@ -1392,6 +1457,8 @@ def parse_capture(cap: dict) -> dict:
         candidates.append({"name": "tooltip", "values": votes_to_map(tip_votes)})
     if combined_map:
         candidates.append({"name": "combined", "values": combined_map})
+    if orphan_votes:
+        candidates.append({"name": "tooltip-position", "values": votes_to_map(orphan_votes)})
     for name, _w in (("library", 3.0), ("network", 2.0), ("runtime", 2.0)):
         v = votes_to_map(mined_by_source.get(name) or {})
         if len(v) >= 2:

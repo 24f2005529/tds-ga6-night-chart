@@ -903,6 +903,7 @@ async def main() -> None:
                                       'headless': HEADLESS, 'once': once, 'run_seconds': run_seconds})
     last_active_key = None
     window_state: dict[str, Any] = {"key": None, "rounds": 0, "perfect": False}
+    last_auth_alert = 0.0
     async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
         while True:
             try:
@@ -933,8 +934,16 @@ async def main() -> None:
                     window_state = {"key": None, "rounds": 0, "perfect": False}
             except PermissionError as e:
                 log_event(conn, 'auth_error', {'error': str(e)})
-                notify('GA6 agent AUTH ERROR', f'Quiz sign/session may be expired.\nError: {e}\nTime: {utc_now()}')
-                log.error('AUTH ERROR - quizSign may be expired. Refresh login and update GA6_QUIZ_SIGN in .env. Sleeping 5 min.')
+                # don't mail every 5 minutes; a human needs to refresh the quiz sign
+                if time.time() - last_auth_alert > 1800:
+                    last_auth_alert = time.time()
+                    notify('GA6 agent AUTH ERROR - quiz sign expired',
+                           'The stored quizSign is no longer accepted, so the agent cannot poll or submit.\n'
+                           'Fix: open https://exam.sanand.workers.dev/tds-2026-09-ga6 in the browser, sign in, '
+                           'then copy localStorage user.quizSign and update GA6_QUIZ_SIGN (local .env, and the '
+                           'GA6_QUIZ_SIGN secret in the GitHub repo).\n'
+                           f'Error: {e}\nTime: {utc_now()}')
+                log.error('AUTH ERROR - quizSign may be expired. Refresh login and update GA6_QUIZ_SIGN. Sleeping 5 min.')
                 if once:
                     raise
                 await asyncio.sleep(300)
